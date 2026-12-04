@@ -151,65 +151,77 @@ func TestRealAppAsarIfAvailable(t *testing.T) {
 	if err != nil {
 		t.Skip("No local Codex/ChatGPT app installed")
 	}
-	asarPath := filepath.Join(app, "Contents", "Resources", "app.asar")
-	buf, err := os.ReadFile(asarPath)
-	if err != nil {
-		t.Skipf("app.asar not readable: %v", err)
+	// 自 ChatGPT Desktop 26.1123 起，Codex 前端 bundle 已从 app.asar 迁移至独立的 webview.asar。
+	// 依次探测所有可能承载 WebView 前端资源的归档包，任一归档包匹配即可。
+	candidates := []string{
+		filepath.Join(app, "Contents", "Resources", "webview.asar"),
+		filepath.Join(app, "Contents", "Resources", "app.asar"),
 	}
-	if len(buf) < 16 {
-		t.Fatalf("app.asar too small")
-	}
-	// asar 文件前 16 字节为头标记与头长度（Little Endian）
-	headerSize := binary.LittleEndian.Uint32(buf[12:16])
-	dataStart := int64(16 + headerSize)
-	headerBytes := buf[16 : 16+headerSize]
-
-	var header asarHeader
-	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		t.Fatalf("unmarshal header failed: %v", err)
-	}
-
+	scanned := 0
 	matchedCount := 0
-	var walk func(entries map[string]*asarEntry, prefix string)
-	walk = func(entries map[string]*asarEntry, prefix string) {
-		for name, entry := range entries {
-			fp := prefix + "/" + name
-			if entry.Files != nil {
-				walk(entry.Files, fp)
-				continue
-			}
-			if !strings.HasSuffix(name, ".js") {
-				continue
-			}
-			offset, _ := strconv.ParseInt(entry.Offset, 10, 64)
-			start := dataStart + offset
-			end := start + entry.Size
-			if end > int64(len(buf)) {
-				continue
-			}
-			fileData := buf[start:end]
-			// 仅针对包含额度限制逻辑的核心 bundle 进行探测
-			if !strings.Contains(string(fileData), "rate_limit?.allowed!==!1") {
-				continue
-			}
-			text := string(fileData)
-			url := "app://-" + fp
-			rep := explain(text, url)
-			if len(rep.Matched) > 0 {
-				matchedCount++
-				for _, m := range rep.Matched {
-					if m != "codex-rate-limit-derived-v2" {
-						t.Errorf("Unexpected mode %s for bundle %s", m, fp)
+	for _, asarPath := range candidates {
+		buf, err := os.ReadFile(asarPath)
+		if err != nil {
+			continue
+		}
+		scanned++
+		if len(buf) < 16 {
+			t.Fatalf("app.asar too small")
+		}
+		// asar 文件前 16 字节为头标记与头长度（Little Endian）
+		headerSize := binary.LittleEndian.Uint32(buf[12:16])
+		dataStart := int64(16 + headerSize)
+		headerBytes := buf[16 : 16+headerSize]
+
+		var header asarHeader
+		if err := json.Unmarshal(headerBytes, &header); err != nil {
+			t.Fatalf("unmarshal header failed: %v", err)
+		}
+
+		var walk func(entries map[string]*asarEntry, prefix string)
+		walk = func(entries map[string]*asarEntry, prefix string) {
+			for name, entry := range entries {
+				fp := prefix + "/" + name
+				if entry.Files != nil {
+					walk(entry.Files, fp)
+					continue
+				}
+				if !strings.HasSuffix(name, ".js") {
+					continue
+				}
+				offset, _ := strconv.ParseInt(entry.Offset, 10, 64)
+				start := dataStart + offset
+				end := start + entry.Size
+				if end > int64(len(buf)) {
+					continue
+				}
+				fileData := buf[start:end]
+				// 仅针对包含额度限制逻辑的核心 bundle 进行探测
+				if !strings.Contains(string(fileData), "rate_limit?.allowed!==!1") {
+					continue
+				}
+				text := string(fileData)
+				url := "app://-" + fp
+				rep := explain(text, url)
+				if len(rep.Matched) > 0 {
+					matchedCount++
+					for _, m := range rep.Matched {
+						if m != "codex-rate-limit-derived-v2" {
+							t.Errorf("Unexpected mode %s for bundle %s", m, fp)
+						}
 					}
 				}
 			}
 		}
+		walk(header.Files, "")
 	}
-	walk(header.Files, "")
 
-	if matchedCount == 0 {
-		t.Fatalf("Expected at least 1 matched bundle in %s, got 0", asarPath)
+	if scanned == 0 {
+		t.Skip("No readable app.asar/webview.asar found")
 	}
-	t.Logf("Successfully matched %d bundles in %s", matchedCount, asarPath)
+	if matchedCount == 0 {
+		t.Fatalf("Expected at least 1 matched bundle in %v, got 0", candidates)
+	}
+	t.Logf("Successfully matched %d bundles in %v", matchedCount, candidates)
 }
 
