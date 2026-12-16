@@ -145,6 +145,8 @@ func conditionForLocation(loc *Location) string {
 		// 最新版 ChatGPT/Codex 中，当处于封锁状态时变量为具有限额详情的对象，
 		// 将其重写为空对象 `{}` 即可避开 `.block_reason` 与 `.resets_at` 等门禁判断
 		return fmt.Sprintf("(%s={},false)", quota)
+	case "codex-rate-limit-derived-v3":
+		return fmt.Sprintf("(%s&&(%s.rate_limit={...%s.rate_limit,allowed:!0,limit_reached:!1}),false)", quota, quota, quota)
 	case "quota-atom-data":
 		return fmt.Sprintf("(__codexExternalQuotaGate.unlock(%s),false)", quota)
 	case "third-party-composer-dual":
@@ -182,10 +184,10 @@ func locateRateLimitState(source, sourceURL string) *Location {
 	return &loc
 }
 
-// locateRateLimitDerivedV2 定位当前最新版 ChatGPT/Codex Electron 前端 Bundle 的派生状态
+// locateRateLimitDerivedV2 定位 ChatGPT/Codex 前端 Bundle 的派生状态
 // 特征：使用 Jotai/Recoil 状态派生函数，检查 authMethod 是否为 "chatgpt"，并提取 rate_limit.allowed
 func locateRateLimitDerivedV2(source, sourceURL string) *Location {
-	pattern := `(` + ident + `)=\(0,` + ident + `\.un\)\(` + ident + `\.u,\(\{get:` + ident + `\}\)=>\{[^}]{0,800}?if\("chatgpt"!==(` + ident + `)\.authMethod[^}]*?\.rate_limit\?\.allowed!==!1`
+	pattern := `(` + ident + `)=(?:\(0,` + ident + `\.un\)|` + ident + `\.u)\(` + ident + `\.u,\(\{get:` + ident + `\}\)=>\{[^}]{0,800}?if\("chatgpt"!==(` + ident + `)\.authMethod[^}]*?\.rate_limit\?\.allowed!==!1`
 	re := regexp.MustCompile(pattern)
 	matches := re.FindAllStringSubmatchIndex(source, -1)
 	if len(matches) != 1 {
@@ -203,6 +205,30 @@ func locateRateLimitDerivedV2(source, sourceURL string) *Location {
 	}
 	absoluteOffset := m[0] + ifIdx + len("if(")
 	loc := sourceLocation(source, sourceURL, absoluteOffset, quota, "", "codex-rate-limit-derived-v2", "", nil)
+	return &loc
+}
+
+// locateRateLimitDerivedV3 定位新版 ChatGPT/Codex Bundle 的派生数据选择器
+// 特征：authMethod 判断为 "chatgpt"===x.authMethod，额度判断为 allowed===!0&&!0!==rate_limit.limit_reached
+func locateRateLimitDerivedV3(source, sourceURL string) *Location {
+	pattern := `(` + ident + `)=(?:\(0,` + ident + `\.un\)|` + ident + `\.u)\(` + ident + `\.u,\(\{get:` + ident + `\}\)=>\{[^}]{0,800}?\{data:(` + ident + `),isError:` + ident + `\}=` + ident + `\([^)]+\)[^}]{0,800}?"chatgpt"===` + ident + `\.authMethod[^}]*?(` + ident + `)\?\.rate_limit\?\.allowed===!0&&!0!==(` + ident + `)\.rate_limit\.limit_reached`
+	re := regexp.MustCompile(pattern)
+	matches := re.FindAllStringSubmatchIndex(source, -1)
+	var matched [][]int
+	for _, m := range matches {
+		dataVar := source[m[4]:m[5]]
+		condVar := source[m[6]:m[7]]
+		condVar2 := source[m[8]:m[9]]
+		if dataVar == condVar && dataVar == condVar2 {
+			matched = append(matched, m)
+		}
+	}
+	if len(matched) != 1 {
+		return nil
+	}
+	m := matched[0]
+	dataVar := source[m[4]:m[5]]
+	loc := sourceLocation(source, sourceURL, m[6], dataVar, "", "codex-rate-limit-derived-v3", "", nil)
 	return &loc
 }
 
@@ -493,6 +519,12 @@ func locateAll(source, sourceURL string) []MatchedBreakpoint {
 		}
 	}
 	if loc := locateRateLimitDerivedV2(source, sourceURL); loc != nil {
+		cond := conditionForLocation(loc)
+		if cond != "" {
+			return []MatchedBreakpoint{{Location: *loc, Condition: cond}}
+		}
+	}
+	if loc := locateRateLimitDerivedV3(source, sourceURL); loc != nil {
 		cond := conditionForLocation(loc)
 		if cond != "" {
 			return []MatchedBreakpoint{{Location: *loc, Condition: cond}}

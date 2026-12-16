@@ -99,6 +99,22 @@ func TestSmokeMockBundles(t *testing.T) {
 	}
 }
 
+// TestNewRateLimitDerivedBundle 覆盖 ChatGPT macOS v26.1212.32238 的新版派生数据选择器。
+func TestNewRateLimitDerivedBundle(t *testing.T) {
+	newBundle := strings.Join([]string{
+		"v9ZH(e,l,t){var n=t(`fo2r`),r=t(`SPnB`),o=t(`OWtl`);",
+		"let s=n.u(o.u,({get:e})=>{let l=e(r.P),{data:t,isError:n}=e(u.I);",
+		`return!n&&"chatgpt"===l.authMethod&&!l.authLoading&&t?.rate_limit?.allowed===!0&&!0!==t.rate_limit.limit_reached?t:null})}`,
+	}, "")
+	loc := locate(newBundle, "app://-/webview/assets/async/new-derived.js")
+	if loc == nil || loc.Mode != "codex-rate-limit-derived-v3" || loc.QuotaVariable != "t" {
+		t.Fatalf("Failed new derived bundle: %+v", loc)
+	}
+	if cond := conditionForLocation(loc); cond != "(t&&(t.rate_limit={...t.rate_limit,allowed:!0,limit_reached:!1}),false)" {
+		t.Fatalf("Failed condition for new derived bundle: got %s", cond)
+	}
+}
+
 // TestConditionValidation 测试变量名安全校验函数，防止恶意/异常的混淆变量名导致 JS 语法注入
 func TestConditionValidation(t *testing.T) {
 	badLoc := &Location{Mode: "codex-local-quota", QuotaVariable: "bad-name;"}
@@ -224,4 +240,3 @@ func TestRealAppAsarIfAvailable(t *testing.T) {
 	}
 	t.Logf("Successfully matched %d bundles in %v", matchedCount, candidates)
 }
-
