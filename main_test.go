@@ -73,11 +73,14 @@ func TestSmokeMockBundles(t *testing.T) {
 		`if("chatgpt"!==t.authMethod||t.authLoading||n.rate_limit?.allowed!==!1)return!1;return!0})}`,
 	}, "")
 	derV2Loc := locate(derivedV2Bundle, "app://-/webview/assets/async/465814.879bc2db3c.js")
-	if derV2Loc == nil || derV2Loc.Mode != "codex-rate-limit-derived-v2" || derV2Loc.QuotaVariable != "t" {
+	if derV2Loc == nil || derV2Loc.Mode != "codex-rate-limit-derived-v2" || derV2Loc.QuotaVariable != "t" || derV2Loc.DataVariable != "n" {
 		t.Fatalf("Failed derivedV2Bundle: %+v", derV2Loc)
 	}
-	if cond := conditionForLocation(derV2Loc); cond != "(t={},false)" {
+	if cond := conditionForLocation(derV2Loc); cond != "(t={},n&&n.rate_limit_upsell&&(n.rate_limit_upsell=null),false)" {
 		t.Fatalf("Failed condition for derivedV2Bundle: got %s", cond)
+	}
+	if wantCol := utf16Len(derivedV2Bundle[:strings.Index(derivedV2Bundle, `if("chatgpt"`)]); derV2Loc.ColumnNumber != wantCol {
+		t.Fatalf("derivedV2 breakpoint column = %d, want if-statement start %d", derV2Loc.ColumnNumber, wantCol)
 	}
 
 	// 用例 6: 原子数据守护模式 (quota-atom-data)

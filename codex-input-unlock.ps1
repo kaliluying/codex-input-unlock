@@ -116,6 +116,9 @@ function Get-RunningOpenAIDesktopProcesses {
   })
   $matches = foreach ($process in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
     if (-not $process.ExecutablePath) { continue }
+    # Chrome 扩展的原生消息宿主是常驻辅助进程，不属于桌面客户端本体，
+    # 不能因为它仍在运行就阻止冷启动。
+    if ($process.Name -eq 'extension-host.exe') { continue }
     $executablePath = [System.IO.Path]::GetFullPath($process.ExecutablePath)
     $packageRoot = $packageRoots | Where-Object {
       $executablePath.StartsWith($_.Prefix, [System.StringComparison]::OrdinalIgnoreCase)
@@ -393,11 +396,13 @@ function Invoke-Launch {
   $statusPath = Join-Path $script:StateDirectory "runtime-status-$stamp.json"
   $stdoutPath = Join-Path $script:LogDirectory "supervisor-$stamp.stdout.log"
   $stderrPath = Join-Path $script:LogDirectory "supervisor-$stamp.stderr.log"
+  # Go flag.Parse 遇到首个非 flag 参数（子命令）即停止解析，
+  # 因此必须把选项放在 supervise 之前。
   $arguments = @(
-    'supervise',
     '--port', [string]$port,
     '--status', $statusPath,
-    '--startup-timeout', [string]$StartupTimeoutSeconds
+    '--startup-timeout', [string]$StartupTimeoutSeconds,
+    'supervise'
   )
   $supervisorArgumentString = ($arguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
   $supervisor = Start-Process -FilePath $script:RuntimeSupervisor -ArgumentList $supervisorArgumentString -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
@@ -572,7 +577,7 @@ try {
     'Inspect' { Invoke-Inspect }
     'Uninstall' { Invoke-WithPatchMutex { Invoke-Uninstall } }
     'Update' {
-      $bin = Ensure-SupervisorBinary
+      $bin = Ensure-Executable
       & $bin update
     }
   }
