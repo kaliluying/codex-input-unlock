@@ -43,6 +43,7 @@ type Location struct {
 	LineNumber                int    `json:"lineNumber"`                          // 目标断点行号 (0-based)
 	ColumnNumber              int    `json:"columnNumber"`                        // 目标断点列号 (以 UTF-16 Code Unit 计量)
 	QuotaVariable             string `json:"quotaVariable"`                       // 前端代码中负责额度封锁判断的关键变量名
+	DataVariable              string `json:"dataVariable,omitempty"`              // 额度响应数据对象变量名（可选，用于清除附带的上浮横幅字段）
 	HostVariable              string `json:"hostVariable,omitempty"`              // 宿主/环境上下文变量名（可选）
 	ConversationQuotaVariable string `json:"conversationQuotaVariable,omitempty"` // 会话级额外额度控制变量（针对双变量校验模式）
 	Mode                      string `json:"mode"`                                // 识别并适用的定位模式标识符
@@ -141,9 +142,17 @@ func conditionForLocation(loc *Location) string {
 		return fmt.Sprintf("(%s=false,false)", quota)
 	case "codex-rate-limit-state":
 		return fmt.Sprintf("(%s=null,false)", quota)
-	case "codex-rate-limit-derived", "codex-rate-limit-derived-v2":
+	case "codex-rate-limit-derived":
 		// 最新版 ChatGPT/Codex 中，当处于封锁状态时变量为具有限额详情的对象，
 		// 将其重写为空对象 `{}` 即可避开 `.block_reason` 与 `.resets_at` 等门禁判断
+		return fmt.Sprintf("(%s={},false)", quota)
+	case "codex-rate-limit-derived-v2":
+		// 重写认证变量使其短路返回未受限；同时清空响应数据上的
+		// rate_limit_upsell，否则新版 UI 仍会渲染“额度已用完”横幅。
+		if safeIdentRe.MatchString(loc.DataVariable) {
+			data := loc.DataVariable
+			return fmt.Sprintf("(%s={},%s&&%s.rate_limit_upsell&&(%s.rate_limit_upsell=null),false)", quota, data, data, data)
+		}
 		return fmt.Sprintf("(%s={},false)", quota)
 	case "codex-rate-limit-derived-v3":
 		return fmt.Sprintf("(%s&&(%s.rate_limit={...%s.rate_limit,allowed:!0,limit_reached:!1}),false)", quota, quota, quota)
@@ -203,8 +212,17 @@ func locateRateLimitDerivedV2(source, sourceURL string) *Location {
 	if ifIdx == -1 {
 		return nil
 	}
-	absoluteOffset := m[0] + ifIdx + len("if(")
+	// 断点必须落在 if 语句起始位置：此处 `t` 已经由前一条 let 初始化，
+	// 条件表达式 `(t={},false)` 才能改写它；若定位到 if 内部表达式，
+	// V8 会顺延到后续可执行位置（例如内层回调的 resetsAt 比较），导致改写错变量。
+	absoluteOffset := m[0] + ifIdx
 	loc := sourceLocation(source, sourceURL, absoluteOffset, quota, "", "codex-rate-limit-derived-v2", "", nil)
+	// 捕获同一 getter 中读取额度响应数据的变量名（如 `n=e(c.I).data`），
+	// 供条件断点清除 rate_limit_upsell 横幅字段。
+	dataRe := regexp.MustCompile(`,(` + ident + `)=` + ident + `\([^)]*\)\.data`)
+	if dm := dataRe.FindStringSubmatch(matchStr[:ifIdx]); len(dm) > 1 {
+		loc.DataVariable = dm[1]
+	}
 	return &loc
 }
 
@@ -1290,9 +1308,12 @@ func resolveBreakpointLocation(session *CDPSession, scriptID string, desired Loc
 		end := cdpLocation{ScriptID: scriptID, LineNumber: *desired.EndLineNumber, ColumnNumber: *desired.EndColumnNumber}
 
 		raw, err := session.Send("Debugger.getPossibleBreakpoints", map[string]any{
-			"start":              start,
-			"end":                end,
-			"restrictToFunction": true,
+			"start": start,
+			"end":   end,
+			// 不能限制在起始位置所在的最内层函数：例如 if 语句本身是合法的
+			// 条件断点位置，但在 restrictToFunction=true 时可能被 V8 过滤掉，
+			// 从而顺延到后面的错误表达式并改写错变量。
+			"restrictToFunction": false,
 		}, 5*time.Second)
 		if err == nil {
 			var res struct {
@@ -1333,9 +1354,12 @@ func resolveBreakpointLocation(session *CDPSession, scriptID string, desired Loc
 		end := cdpLocation{ScriptID: scriptID, LineNumber: desired.LineNumber, ColumnNumber: desired.ColumnNumber + radius}
 
 		raw, err := session.Send("Debugger.getPossibleBreakpoints", map[string]any{
-			"start":              start,
-			"end":                end,
-			"restrictToFunction": true,
+			"start": start,
+			"end":   end,
+			// 不能限制在起始位置所在的最内层函数：例如 if 语句本身是合法的
+			// 条件断点位置，但在 restrictToFunction=true 时可能被 V8 过滤掉，
+			// 从而顺延到后面的错误表达式并改写错变量。
+			"restrictToFunction": false,
 		}, 5*time.Second)
 		if err == nil {
 			var res struct {
@@ -1370,7 +1394,9 @@ type armedBreakpoint struct {
 	ActualLocation    cdpLocation `json:"actualLocation"`
 }
 
-func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, port int, statusPath string, onReady func()) error {
+var errReloadForGate = errors.New("reload page to re-evaluate quota gate")
+
+func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, port int, statusPath string, triggerReload bool, onReady func()) error {
 	session, err := newCDPSession(target.WebSocketDebuggerURL, 5*time.Second)
 	if err != nil {
 		return err
@@ -1458,6 +1484,16 @@ func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, 
 	reportStatus(statusPath, "ready", readyDetails)
 	if onReady != nil {
 		onReady()
+	}
+
+	if triggerReload {
+		// 页面可能在断点挂载前就已计算并缓存了额度派生状态（此时首屏仍会锁定），
+		// 主动刷新一次让其在断点生效后重新求值。只做一次，避免重连时死循环。
+		time.Sleep(200 * time.Millisecond)
+		if _, err := session.Send("Page.reload", map[string]any{"ignoreCache": false}, 3*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "[reload] Page.reload failed: %v\n", err)
+		}
+		return errReloadForGate
 	}
 
 	reloadDetected := int32(0)
@@ -1608,6 +1644,7 @@ func runSupervise(ctx context.Context, port int, gateFile, statusPath string, st
 
 	deadline := time.Now().Add(startupTimeout)
 	everReady := false
+	didReload := false
 	var missingSince time.Time
 	var lastRetryError error
 
@@ -1641,6 +1678,11 @@ func runSupervise(ctx context.Context, port int, gateFile, statusPath string, st
 				if appPath != "" && !isAppRunning(appPath) {
 					return nil
 				}
+				// Windows Store 安装通常拿不到 appPath；端口持续失联超过 10 秒也视为应用已退出，
+				// 避免每次重启都残留一个空转的守护进程。
+				if appPath == "" && time.Since(missingSince) > 10*time.Second {
+					return nil
+				}
 			}
 			time.Sleep(500 * time.Millisecond)
 			continue
@@ -1653,12 +1695,17 @@ func runSupervise(ctx context.Context, port int, gateFile, statusPath string, st
 			"targetUrl": target.URL,
 		})
 
-		err = superviseTarget(ctx, target, gateSource, port, statusPath, func() {
+		err = superviseTarget(ctx, target, gateSource, port, statusPath, !didReload, func() {
 			everReady = true
 			fmt.Printf("Codex input unlock ready on port %d.\n", port)
 		})
 
 		if err != nil {
+			if errors.Is(err, errReloadForGate) {
+				didReload = true
+				time.Sleep(300 * time.Millisecond)
+				continue
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -2147,9 +2194,19 @@ func main() {
 		killExistingFlag   = flag.Bool("kill-existing", false, "若检测到客户端已有实例在运行，先自动退出旧实例")
 		detachFlag         = flag.Bool("detach", false, "以后台静默方式托管运行，并在断点就绪后立刻退出终端控制台")
 	)
+	parsedArgs := os.Args[1:]
+	subcommand := ""
+	if len(parsedArgs) > 0 && !strings.HasPrefix(parsedArgs[0], "-") {
+		// 兼容 "<子命令> --flag value ..." 的写法：Go 的 flag.Parse 遇到第一个
+		// 非 flag 参数就会停止解析，因此先取出子命令，再解析其后的选项。
+		subcommand = parsedArgs[0]
+		os.Args = append([]string{os.Args[0]}, parsedArgs[1:]...)
+	}
 	flag.Parse()
-
 	args := flag.Args()
+	if subcommand != "" {
+		args = append([]string{subcommand}, args...)
+	}
 	cmd := ""
 	isDetached := *detachFlag
 	// 兼容任意位置出现的 --detach 或子命令
