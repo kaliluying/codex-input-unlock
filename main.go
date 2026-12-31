@@ -1394,8 +1394,6 @@ type armedBreakpoint struct {
 	ActualLocation    cdpLocation `json:"actualLocation"`
 }
 
-var errReloadForGate = errors.New("reload page to re-evaluate quota gate")
-
 func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, port int, statusPath string, triggerReload bool, onReady func()) error {
 	session, err := newCDPSession(target.WebSocketDebuggerURL, 5*time.Second)
 	if err != nil {
@@ -1439,18 +1437,27 @@ func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, 
 				fmt.Fprintf(os.Stderr, "[skip-breakpoint] %s: %v\n", candidate.Location.Mode, err)
 				continue
 			}
-			setRaw, err := session.Send("Debugger.setBreakpoint", map[string]any{
-				"location":  actualLoc,
-				"condition": candidate.Condition,
+			// 使用按 URL 绑定的断点而不是按 scriptId 绑定的断点：
+			// Page.reload 后旧 scriptId 失效，但 URL 断点会持久存在并自动
+			// 命中新文档重新加载的同一 bundle，避免刷新后的重新求值竞态。
+			setRaw, err := session.Send("Debugger.setBreakpointByUrl", map[string]any{
+				"urlRegex":    candidate.Location.URLRegex,
+				"lineNumber":  actualLoc.LineNumber,
+				"columnNumber": actualLoc.ColumnNumber,
+				"condition":   candidate.Condition,
 			}, 5*time.Second)
 			if err != nil {
 				continue
 			}
 			var setRes struct {
-				BreakpointID   string      `json:"breakpointId"`
-				ActualLocation cdpLocation `json:"actualLocation"`
+				BreakpointID string        `json:"breakpointId"`
+				Locations    []cdpLocation `json:"locations"`
 			}
 			if err := json.Unmarshal(setRaw, &setRes); err == nil && setRes.BreakpointID != "" {
+				actual := actualLoc
+				if len(setRes.Locations) > 0 {
+					actual = setRes.Locations[0]
+				}
 				armedBreakpoints = append(armedBreakpoints, armedBreakpoint{
 					BundleURL:    script.url,
 					Mode:         candidate.Location.Mode,
@@ -1460,7 +1467,7 @@ func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, 
 						LineNumber:   candidate.Location.LineNumber,
 						ColumnNumber: candidate.Location.ColumnNumber,
 					},
-					ActualLocation: setRes.ActualLocation,
+					ActualLocation: actual,
 				})
 			}
 		}
@@ -1486,23 +1493,25 @@ func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, 
 		onReady()
 	}
 
-	if triggerReload {
-		// 页面可能在断点挂载前就已计算并缓存了额度派生状态（此时首屏仍会锁定），
-		// 主动刷新一次让其在断点生效后重新求值。只做一次，避免重连时死循环。
-		time.Sleep(200 * time.Millisecond)
-		if _, err := session.Send("Page.reload", map[string]any{"ignoreCache": false}, 3*time.Second); err != nil {
-			fmt.Fprintf(os.Stderr, "[reload] Page.reload failed: %v\n", err)
-		}
-		return errReloadForGate
-	}
-
 	reloadDetected := int32(0)
 	session.On("Runtime.executionContextsCleared", func(json.RawMessage) {
 		atomic.StoreInt32(&reloadDetected, 1)
 	})
 
+	if triggerReload {
+		// 页面可能在断点挂载前就已计算并缓存了额度派生状态（此时首屏仍会锁定），
+		// 主动刷新一次让其在断点生效后重新求值。因为断点已按 URL 绑定，
+		// 当前 CDP 会话保持连接就能让条件在新文档加载时命中，不能在此处断开重连，
+		// 否则新页面可能在重连并重新挂断点之前就完成求值，重新锁死。
+		time.Sleep(200 * time.Millisecond)
+		if _, err := session.Send("Page.reload", map[string]any{"ignoreCache": false}, 3*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "[reload] Page.reload failed: %v\n", err)
+		}
+	}
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	probeFailures := 0
 
 	for {
 		select {
@@ -1511,13 +1520,20 @@ func superviseTarget(ctx context.Context, target *cdpTarget, gateSource string, 
 		case <-session.closed:
 			return errors.New("cdp session closed unexpectedly")
 		case <-ticker.C:
-			if atomic.LoadInt32(&reloadDetected) == 1 {
-				return errors.New("execution context cleared (reload detected)")
+			if atomic.SwapInt32(&reloadDetected, 0) == 1 {
+				// 页面刷新期间执行上下文短暂重建，继续等待并重试探针即可；
+				// URL 断点会继续留在当前会话中命中新加载的 bundle。
+				probeFailures = 0
 			}
 			val, err := session.Evaluate("(() => ({ alive: Boolean(globalThis.__codexExternalQuotaGate && (globalThis.__codexInputUnlockState?.breakpoint || globalThis.__codexExternalPatchState?.breakpoint)), stats: globalThis.__codexExternalQuotaGate?.stats ?? null }))()")
 			if err != nil {
-				return err
+				probeFailures++
+				if probeFailures >= 10 {
+					return err
+				}
+				continue
 			}
+			probeFailures = 0
 			if m, ok := val.(map[string]any); ok {
 				if alive, _ := m["alive"].(bool); !alive {
 					return errors.New("unlock gate probe returned not alive")
@@ -1695,17 +1711,16 @@ func runSupervise(ctx context.Context, port int, gateFile, statusPath string, st
 			"targetUrl": target.URL,
 		})
 
-		err = superviseTarget(ctx, target, gateSource, port, statusPath, !didReload, func() {
+		triggerReload := !didReload
+		err = superviseTarget(ctx, target, gateSource, port, statusPath, triggerReload, func() {
 			everReady = true
+			if triggerReload {
+				didReload = true
+			}
 			fmt.Printf("Codex input unlock ready on port %d.\n", port)
 		})
 
 		if err != nil {
-			if errors.Is(err, errReloadForGate) {
-				didReload = true
-				time.Sleep(300 * time.Millisecond)
-				continue
-			}
 			if ctx.Err() != nil {
 				return nil
 			}
